@@ -1,6 +1,7 @@
 """Qwen3-ASR model compatible with HuggingFace weights"""
 
 import logging
+import os
 from types import MethodType
 from typing import Iterable
 
@@ -42,6 +43,14 @@ from .encoder_cuda_graph import (
 install_fp8_linears: LazyImport = LazyImport(
     "sglang_omni.kernels.fp8_linear", "install_fp8_linears"
 )
+
+ASR_DIRECT_KV = (
+    os.environ.get("SGLANG_OMNI_ASR_DIRECT_KV") == "1" and current_platform.is_npu()
+)
+if ASR_DIRECT_KV:
+    from .asr_npu_decode import enable_direct_decode, prepare_slots
+else:
+    pass
 
 logger = logging.getLogger(__name__)
 fused_qk_norm_rope = current_platform.get_fused_qk_norm_rope()
@@ -160,6 +169,15 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
             prefix=add_prefix("language_model", prefix),
         )
         enable_fused_asr_qk_norm_rope(self.language_model)
+        self.direct_decode = (
+            ASR_DIRECT_KV
+            and quant_config is None
+            and enable_direct_decode(self.language_model)
+        )
+        if ASR_DIRECT_KV:
+            logger.info(f"ASR direct KV eligible={self.direct_decode}")
+        else:
+            pass
         self.pattern = MultiModalityDataPaddingPatternMultimodalTokens()
         self.encoder_graph_runner: Qwen3ASREncoderLayerStackGraphRunner | None = None
 
@@ -389,6 +407,10 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
             non_blocking=True,
         ).contiguous()
 
+        if ASR_DIRECT_KV and self.direct_decode:
+            forward_batch.asr_direct_slots = prepare_slots(forward_batch, positions)
+        else:
+            pass
         hidden_states = general_mm_embed_routine(
             input_ids=input_ids,
             forward_batch=forward_batch,
